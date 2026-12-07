@@ -837,23 +837,31 @@ function excludeInternalTransfers(recs){
   recs.forEach(r=>{if(r.transferId)legCount[r.transferId]=(legCount[r.transferId]||0)+1;});
   return recs.filter(r=>!(r.transferId&&legCount[r.transferId]>=2));
 }
-function calcSet(recs){
+// Shared totals for one set of records; amtOf(r) gives the amount in the wanted currency.
+// Payouts (dividends/coupons) are cash: when money later leaves the instrument (withdrawal or a
+// transfer to another tracked position) it is taken from that cash first, so those payouts count
+// as reinvested *here* only to the extent they stayed. Without this, coupons moved to another
+// position show up twice — once in "Вкладено" as reinvested, once in "Виведено".
+function calcTotals(recs,amtOf){
   recs=excludeInternalTransfers(recs);
-  let contGross=0,withdrawn=0,div=0,divNotReinv=0,cap=0;
-  recs.forEach(r=>{const amt=toBase(r.amount||0,r.currency||'UAH');if(r.type==='contribution')contGross+=amt;else if(r.type==='withdrawal')withdrawn+=amt;else if(r.type==='dividends'){div+=amt;if(r.reinvested===false)divNotReinv+=amt;}else cap+=amt;});
+  let contGross=0,withdrawn=0,withdrawnReal=0,transferredOut=0,div=0,divNotReinv=0,cap=0;
+  const transferTo=new Set();
+  recs.forEach(r=>{const amt=amtOf(r);if(r.type==='contribution')contGross+=amt;else if(r.type==='withdrawal'){withdrawn+=amt;if(r.transferId){transferredOut+=amt;const m=(r.note||'').match(/→\s*(.+)$/);if(m)transferTo.add(m[1].trim());}else withdrawnReal+=amt;}else if(r.type==='dividends'){div+=amt;if(r.reinvested===false)divNotReinv+=amt;}else cap+=amt;});
   const cont=contGross+withdrawn; // net working capital (withdrawn already negative)
-  const divReinv=div-divNotReinv;
+  const divPaidIn=div-divNotReinv; // payouts left in the instrument when received
+  const divReinv=Math.max(0,divPaidIn+withdrawn); // part of them that is still there after outflows
   const investedTotal=contGross+divReinv; // "Вкладено" = зовнішні кошти + реінвестовані виплати
-  const last=cont+divReinv+cap; // balance excludes non-reinvested dividends
+  const last=cont+divPaidIn+cap; // balance excludes non-reinvested dividends
   const profit=div+cap; // profit includes ALL dividends regardless of reinvestment
-  return{cont,contGross,withdrawn,div,divNotReinv,divReinv,investedTotal,cap,last,profit};
+  return{cont,contGross,withdrawn,withdrawnReal,transferredOut,transferTo:[...transferTo],div,divNotReinv,divReinv,investedTotal,cap,last,profit};
 }
+function calcSet(recs){return calcTotals(recs,r=>toBase(r.amount||0,r.currency||'UAH'));}
 // One big stat box + N smaller "source" boxes beside it, laid out via inline grid-template-columns
 // so the count of satellites is free to grow (new income/invested source types) without CSS changes.
 function bigBoxRow(big,sats){
   const bigHtml=`<div class="card big"><div class="cl">${big.cl}</div><div class="cv ${big.cvClass||''}" style="${big.cvStyle||''}">${big.cv}</div>${big.cs?`<div class="cs">${big.cs}</div>`:''}</div>`;
   if(!sats.length)return`<div class="bigrow" style="grid-template-columns:1fr">${bigHtml}</div>`;
-  const satsHtml=sats.map(s=>`<div class="card sat"><div class="cl">${s.cl}</div><div class="cv ${s.cvClass||''}" style="${s.cvStyle||''}">${s.cv}</div></div>`).join('');
+  const satsHtml=sats.map(s=>`<div class="card sat"><div class="cl">${s.cl}</div><div class="cv ${s.cvClass||''}" style="${s.cvStyle||''}">${s.cv}</div>${s.cs?`<div class="cs">${s.cs}</div>`:''}</div>`).join('');
   return`<div class="bigrow" style="grid-template-columns:1.6fr repeat(${sats.length},1fr)">${bigHtml}${satsHtml}</div>`;
 }
 
@@ -1170,14 +1178,7 @@ function renderInvest(){
     }
     const setCalc=calcSet(filtered); // base-currency totals
     // native-currency totals (only meaningful if singleCur; otherwise per-currency breakdown)
-    function calcNative(recs,curCode){
-      let contGross=0,withdrawn=0,div=0,divNotReinv=0,cap=0;
-      excludeInternalTransfers(recs).filter(r=>(r.currency||'UAH')===curCode).forEach(r=>{const amt=r.amount||0;if(r.type==='contribution')contGross+=amt;else if(r.type==='withdrawal')withdrawn+=amt;else if(r.type==='dividends'){div+=amt;if(r.reinvested===false)divNotReinv+=amt;}else cap+=amt;});
-      const cont=contGross+withdrawn;
-      const divReinv=div-divNotReinv;
-      const investedTotal=contGross+divReinv;
-      return{cont,contGross,withdrawn,div,divNotReinv,divReinv,investedTotal,cap,last:cont+divReinv+cap,profit:div+cap};
-    }
+    function calcNative(recs,curCode){return calcTotals(recs.filter(r=>(r.currency||'UAH')===curCode),r=>r.amount||0);}
     const natCalc=singleCur?calcNative(filtered,singleCur):null;
     const profitPct=setCalc.contGross>0?((setCalc.profit/setCalc.contGross)*100).toFixed(1):null;
     // Money-weighted annualized rate: weight each contribution by amount and days held until today
@@ -1265,13 +1266,17 @@ function renderInvest(){
       ]
     );
 
-    // "Виведено" combines real withdrawal transactions (net of internal transfers) with dividends
-    // paid out rather than reinvested — both are money that left the compounding balance.
-    const withdrawnRaw=invMode==='native'&&natCalc?Math.abs(natCalc.withdrawn):Math.abs(setCalc.withdrawn);
+    // Money that left this view: real withdrawals plus dividends paid out rather than reinvested go
+    // under "Виведено"; transfers to another tracked position are shown separately — they are not
+    // money taken out, just moved (and they disappear entirely when both positions are selected).
+    const C=invMode==='native'&&natCalc?natCalc:setCalc;
+    const withdrawnRaw=Math.abs(C.withdrawnReal);
     const notReinvRaw=invMode==='native'&&singleCur?notReinvNat:notReinvBase;
-    const totalOutRaw=withdrawnRaw+notReinvRaw;
-    const totalOutDisp=fmtM(totalOutRaw,totalOutRaw,singleCur);
-    const row4Html=totalOutRaw>0.01?bigBoxRow({cl:'Виведено',cv:totalOutDisp,cvStyle:'color:#6f7a8c'},[]):'';
+    const outRaw=withdrawnRaw+notReinvRaw;
+    const transferRaw=Math.abs(C.transferredOut);
+    const outBox=outRaw>0.01?{cl:'Виведено',cv:fmtM(outRaw,outRaw,singleCur),cvStyle:'color:#6f7a8c'}:null;
+    const trBox=transferRaw>0.01?{cl:'Переведено',cv:fmtM(transferRaw,transferRaw,singleCur),cvStyle:'color:#6f7a8c',cs:C.transferTo.length?'→ '+C.transferTo.join(', '):''}:null;
+    const row4Html=outBox&&trBox?bigBoxRow(outBox,[trBox]):(outBox||trBox)?bigBoxRow(outBox||trBox,[]):'';
 
     const metricsHtml=`${selectedListNote}${mixedNote}${row1Html}${row2Html}${row3Html}${row4Html}`;
 
